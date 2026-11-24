@@ -1,1 +1,1 @@
-const {SELECTORS}=require('../selectors');async function handler({page:_0x1e2454}){await _0x1e2454['waitForSelector'](SELECTORS['agreement']['continueButton']),await _0x1e2454['click'](SELECTORS['agreement']['continueButton']);}module['exports']={'handler':handler};
+const {SELECTORS}=require('../selectors');async function handler({page:_0x26239f}){await _0x26239f['waitForSelector'](SELECTORS['agreement']['continueButton']),await _0x26239f['click'](SELECTORS['agreement']['continueButton']);}module['exports']={'handler':handler};

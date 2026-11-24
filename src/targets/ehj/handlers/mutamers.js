@@ -1,1 +1,1 @@
-const {SELECTORS}=require('../selectors');async function handler({page:_0x48ab5a}){await _0x48ab5a['waitForSelector'](SELECTORS['mutamerList']['addMutamerButton']),await _0x48ab5a['click'](SELECTORS['mutamerList']['addMutamerButton']);}module['exports']={'handler':handler};
+const {SELECTORS}=require('../selectors');async function handler({page:_0xd29314}){await _0xd29314['waitForSelector'](SELECTORS['mutamerList']['addMutamerButton']),await _0xd29314['click'](SELECTORS['mutamerList']['addMutamerButton']);}module['exports']={'handler':handler};

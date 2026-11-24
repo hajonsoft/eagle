@@ -119,46 +119,27 @@ function getChromeInstallInstructions(executablePath) {
   const versionDirectoryIndex = pathSegments.findIndex((segment) =>
     /^(win32|win64|linux|mac|mac_arm)-\d+\.\d+\.\d+\.\d+$/.test(segment),
   );
+
   if (versionDirectoryIndex < 0) {
-    return "Run `npx puppeteer browsers install chrome` to install Puppeteer's matching Chrome.";
+    return "Run `npx puppeteer browsers install chrome` in your terminal to install Puppeteer's matching Chrome.";
   }
 
   const versionDirectory = pathSegments[versionDirectoryIndex];
-  const [, cachePlatform, version] = versionDirectory.match(
+  const [, , version] = versionDirectory.match(
     /^(win32|win64|linux|mac|mac_arm)-(\d+\.\d+\.\d+\.\d+)$/,
   );
-  const archivePlatform = {
-    win32: "win32",
-    win64: "win64",
-    linux: "linux64",
-    mac: "mac-x64",
-    mac_arm: "mac-arm64",
-  }[cachePlatform];
-  const archiveFolder = `chrome-${archivePlatform}`;
-  const versionDirectoryPath = executablePath.slice(
-    0,
-    executablePath.indexOf(`${path.sep}${versionDirectory}${path.sep}`) +
-      versionDirectory.length +
-      path.sep.length,
-  );
-  const downloadUrl = `https://storage.googleapis.com/chrome-for-testing-public/${version}/${archivePlatform}/${archiveFolder}.zip`;
 
-  if (os.platform() === "win32") {
-    const powershellDestination = versionDirectoryPath.replace(/'/g, "''");
-    return `curl -L -o ${archiveFolder}.zip ${downloadUrl} && tar -xf ${archiveFolder}.zip && powershell -NoProfile -Command "$ErrorActionPreference='Stop'; New-Item -ItemType Directory -Force -Path '${powershellDestination}' | Out-Null; Copy-Item -Path '.\\${archiveFolder}' -Destination '${powershellDestination}' -Recurse -Force"`;
-  }
-
-  return `curl -L -o ${archiveFolder}.zip ${downloadUrl} && unzip -o ${archiveFolder}.zip && mkdir -p "${versionDirectoryPath}" && cp -R "${archiveFolder}" "${versionDirectoryPath}"`;
+  return `Run \`npx puppeteer browsers install chrome@${version}\` in your terminal. This installs the exact Chrome version into Puppeteer's cache and avoids manual copying.`;
 }
 
 function logChromeInstallInstructions(executablePath) {
   const terminal =
     os.platform() === "win32"
-      ? "Windows Command Prompt"
+      ? "Windows PowerShell or Command Prompt"
       : os.platform() === "darwin"
         ? "macOS Terminal"
         : "your terminal";
-  console.log(`Run this single command in ${terminal}:`);
+  console.log(`Run this command in ${terminal}:`);
   console.log(getChromeInstallInstructions(executablePath));
 }
 
@@ -2262,7 +2243,7 @@ async function SolveIamNotARobot(
         if (!el || touched.has(el)) {
           return;
         }
-        touched.add(el);
+               touched.add(el);
         if (!el.style.display) {
           el.style.display = "none";
         }

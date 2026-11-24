@@ -1,1 +1,1 @@
-const {SELECTORS}=require('../selectors');async function handler({currentPage:_0x39bc9d}){if(!_0x39bc9d)return;await _0x39bc9d['waitForSelector'](SELECTORS['agreement']['continue']),await _0x39bc9d['click'](SELECTORS['agreement']['continue']);}module['exports']={'handler':handler};
+const {SELECTORS}=require('../selectors');async function handler({currentPage:_0x187063}){if(!_0x187063)return;await _0x187063['waitForSelector'](SELECTORS['agreement']['continue']),await _0x187063['click'](SELECTORS['agreement']['continue']);}module['exports']={'handler':handler};

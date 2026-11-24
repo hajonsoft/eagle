@@ -1,1 +1,1 @@
-async function clickWhenReady(_0x4cd31c,_0x1ed6ef,_0x6fb034){await _0x4cd31c['waitForSelector'](_0x1ed6ef,_0x6fb034),await _0x4cd31c['click'](_0x1ed6ef);}module['exports']={'clickWhenReady':clickWhenReady};
+async function clickWhenReady(_0x49d00d,_0x385919,_0x23dabf){await _0x49d00d['waitForSelector'](_0x385919,_0x23dabf),await _0x49d00d['click'](_0x385919);}module['exports']={'clickWhenReady':clickWhenReady};
