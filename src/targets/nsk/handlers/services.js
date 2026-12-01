@@ -1,1 +1,1 @@
-const {defaultDomain}=require('../knowledge');async function handler({page:_0x5e8e52}){await _0x5e8e52['goto'](defaultDomain+'/umrah/reception/contracts',{'waitUntil':'domcontentloaded'});}module['exports']={'handler':handler};
+const {defaultDomain}=require('../knowledge');async function handler({page:_0x1ff851}){await _0x1ff851['goto'](defaultDomain+'/umrah/reception/contracts',{'waitUntil':'domcontentloaded'});}module['exports']={'handler':handler};

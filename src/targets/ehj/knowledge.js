@@ -31,6 +31,10 @@ const config = [
     regex: `${defaultDomain}/protected/hm/user-journey/?(?:\\?.*)?$`,
   },
   {
+    name: "user-journey",
+    regex: `${defaultDomain}/protected/dhc/user-journey/?(?:\\?.*)?$`,
+  },
+  {
     name: "data-entry-method",
     regex: `${defaultDomain}/protected-applicant-st/add/data-entry-method/?$`,
   },

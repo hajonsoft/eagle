@@ -1,1 +1,1 @@
-function isEnglishOnly(){return process['argv']['some'](_0x54701d=>_0x54701d['toLowerCase']()==='--lang=en');}module['exports']={'isEnglishOnly':isEnglishOnly};
+function isEnglishOnly(){return process['argv']['some'](_0x5c4ad5=>_0x5c4ad5['toLowerCase']()==='--lang=en');}module['exports']={'isEnglishOnly':isEnglishOnly};

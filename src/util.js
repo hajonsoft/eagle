@@ -121,7 +121,7 @@ function getChromeInstallInstructions(executablePath) {
   );
 
   if (versionDirectoryIndex < 0) {
-    return "Run `npx puppeteer browsers install chrome` in your terminal to install Puppeteer's matching Chrome.";
+    return "npx puppeteer browsers install chrome";
   }
 
   const versionDirectory = pathSegments[versionDirectoryIndex];
@@ -129,7 +129,7 @@ function getChromeInstallInstructions(executablePath) {
     /^(win32|win64|linux|mac|mac_arm)-(\d+\.\d+\.\d+\.\d+)$/,
   );
 
-  return `Run \`npx puppeteer browsers install chrome@${version}\` in your terminal. This installs the exact Chrome version into Puppeteer's cache and avoids manual copying.`;
+  return `npx puppeteer browsers install chrome@${version}`;
 }
 
 function logChromeInstallInstructions(executablePath) {
@@ -139,7 +139,7 @@ function logChromeInstallInstructions(executablePath) {
       : os.platform() === "darwin"
         ? "macOS Terminal"
         : "your terminal";
-  console.log(`Run this command in ${terminal}:`);
+  console.log(`Copy and run this command in ${terminal}:`);
   console.log(getChromeInstallInstructions(executablePath));
 }
 
@@ -1094,24 +1094,37 @@ async function controller(page, structure, travellers) {
         const controller = structureParam.controller;
         const container = document.querySelector(controller.selector);
         const handleMethodName = params[2];
-        const visaPath = structureParam.controller.visaPath || params[3];
-        const htmlContent = params[4];
-        const pax = params[5];
-        const lastTraveler = params[6];
-        const isLooping = params[7];
-        const sendAllLabel = params[8];
+        const htmlContent = params[3];
+        const pax = params[4];
+        const lastTraveler = params[5];
+        const isLooping = params[6];
+        const sendAllLabel = params[7];
         const paxLabel = `${pax.length}`;
         const renderedHtml = `${htmlContent
           .replace(/{handleMethodName}/, handleMethodName)
           .replace(/{options}/, optionsParam)
           .replace(/{backcolor}/, isLooping ? "#76FF03" : "#8BC34B")
-          .replace(/{visaPath}/, visaPath)
           .replace(/{pax}/, paxLabel)
           .replace(/{current}/, (parseInt(lastTraveler) + 1).toString())
           .replace(/{mokhaa}/, controller.mokhaa ? "block" : "none")}`.replace(
           /{sendall}/,
           sendAllLabel,
-        );
+        ).replace(/{looping}/, String(isLooping));
+        const setCaravanLabel = (root) => {
+          const label = root?.querySelector("#eagle_caravan");
+          if (!label) {
+            return;
+          }
+
+          const caravanName = String(controller.caravan ?? "")
+            .normalize("NFKC")
+            .replace(/[^\p{L}\p{M}\p{N}\s]/gu, "")
+            .replace(/\s+/g, " ")
+            .trim();
+          label.textContent = caravanName;
+          label.title = caravanName;
+          label.hidden = !caravanName;
+        };
 
         if (controller.fixedTopFullWidth) {
           const mountId = controller.mountId || "hajonsoft-eagle-fixed-controller";
@@ -1132,6 +1145,7 @@ async function controller(page, structure, travellers) {
           }
 
           mount.innerHTML = renderedHtml;
+          setCaravanLabel(mount);
 
           const eagleContainer = mount.querySelector("#eagle_container");
           if (eagleContainer) {
@@ -1149,17 +1163,19 @@ async function controller(page, structure, travellers) {
         }
 
         container.outerHTML = renderedHtml;
+        setCaravanLabel(document.getElementById("eagle_container"));
       },
       [
         structure,
         options,
         controllerHandleMethod,
-        path.join(homedir, "hajonsoft", "visa"),
         html,
         travellers,
         lastTraveler,
         isLooping,
-        isEnglishOnly() ? "Continuous" : "Continuous مستمر",
+        isLooping
+          ? "Stop looping | أوقف التكرار"
+          : "Continue automatically | تابع تلقائيًا",
       ],
     );
   } catch (err) {
@@ -1207,9 +1223,11 @@ function registerLoop() {
   console.log("Loop registered");
 }
 function unregisterLoop() {
-  if (fs.existsSync(getPath("loop.txt"))) {
-    fs.unlink(getPath("loop.txt"), (err) => {});
+  const loopFilePath = getPath("loop.txt");
+  if (fs.existsSync(loopFilePath)) {
+    fs.unlinkSync(loopFilePath);
   }
+  console.log("Loop unregistered");
 }
 function getVisaCount() {
   const files = fs.readdirSync(path.join(homedir, "hajonsoft", "visa"));
@@ -1289,6 +1307,18 @@ async function commander(page, structure, travellers) {
             structureParam.controller.title +
               " " +
               structureParam.controller.arabicTitle,
+          )
+          .replace(
+            /{workingTitle}/g,
+            controller.workingTitle || "Working... | جارٍ التنفيذ...",
+          )
+          .replace(
+            /{completedTitle}/g,
+            controller.completedTitle || "Done | اكتمل",
+          )
+          .replace(
+            /{errorTitle}/g,
+            controller.errorTitle || "Failed; retry | فشل التنفيذ؛ أعد المحاولة",
           );
         container.outerHTML = controller.keepOriginalElement
           ? `<div>${container.outerHTML}${htmlContent}</div>`
@@ -2461,7 +2491,9 @@ const infoMessage = async (
   const isCloudRun = Boolean(global.headless);
   if (page) {
     try {
-      await page.evaluate("document.title='" + message + "'");
+      await page.evaluate((title) => {
+        document.title = title;
+      }, message);
       // Capture screenshot and display image in log
       if (isCloudRun && takeScreenShot) {
         await page.screenshot({ path: screenshotFileName, fullPage: true });
