@@ -375,9 +375,14 @@ async function hardenPageFingerprint(currentPage) {
 
 async function initPage(config, onContentLoaded, data) {
   externalChromeSession = false;
-  const useExternalNshChrome =
-    data?.system?.name === "nsh" &&
-    process.argv.includes("--nsh-external-chrome");
+  const isNshSystem = data?.system?.name === "nsh";
+  const externalNshChromeRequested =
+    process.argv.includes("--nsh-external-chrome") ||
+    process.argv.includes("--nsh-external-chrome=true");
+  const disableExternalNshChrome = process.argv.includes(
+    "--nsh-external-chrome=false",
+  );
+  const isCloudRun = Boolean(data?.info?.caravan?.startsWith("CLOUD_"));
   const args = [
     "--disable-web-security",
     "--disable-features=IsolateOrigins,site-per-process",
@@ -385,11 +390,7 @@ async function initPage(config, onContentLoaded, data) {
     "--use-fake-ui-for-media-stream",
   ];
 
-  const isCloudRun = Boolean(data?.info?.caravan?.startsWith("CLOUD_"));
   const isNskSystem = data?.system?.name === "nsk";
-  if (!isCloudRun && !useExternalNshChrome) {
-    args.push("--incognito");
-  }
 
   args.push(
     "--disable-blink-features=AutomationControlled",
@@ -409,6 +410,14 @@ async function initPage(config, onContentLoaded, data) {
   const isVisualHeadless = Boolean(
     global.visualHeadless || process.argv.includes("--visualHeadless"),
   );
+  const canUseExternalNshChrome =
+    !isCloudRun && !isHeadless && !isVisualHeadless && !global.headless;
+  const useExternalNshChrome =
+    isNshSystem && !disableExternalNshChrome && canUseExternalNshChrome;
+
+  if (!isCloudRun && !useExternalNshChrome) {
+    args.push("--incognito");
+  }
 
   let defaultViewport = null;
   if (process.argv.includes("--auto")) {
@@ -522,11 +531,25 @@ async function initPage(config, onContentLoaded, data) {
     ? false
     : !global.debug && (isCloudRun || isHeadless);
   if (
-    useExternalNshChrome &&
-    (isCloudRun || isHeadless || isVisualHeadless || global.headless)
+    isNshSystem &&
+    externalNshChromeRequested &&
+    !canUseExternalNshChrome
   ) {
     throw new Error(
       "--nsh-external-chrome requires a visible, non-cloud NSH run.",
+    );
+  }
+
+  if (isNshSystem) {
+    console.log(
+      `NSH browser mode: ${
+        useExternalNshChrome
+          ? "external Chrome (default)"
+          : "Puppeteer-managed Chrome"
+      }.` +
+        (useExternalNshChrome
+          ? " Use --nsh-external-chrome=false to use Puppeteer-managed Chrome."
+          : ""),
     );
   }
 

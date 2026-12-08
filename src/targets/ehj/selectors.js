@@ -36,7 +36,7 @@ const SELECTORS = {
   },
   dataEntry: {
     automaticScan:
-      "#content > div > app-applicant-add > app-data-entry-method > div > app-main-card > div > div.body.collapse.show > div.choices-container.justify-content-start > div:nth-child(2) > label > div > p-radiobutton > div > div.p-radiobutton-box",
+      "#content > div > app-applicant-add > app-data-entry-method > div > app-main-card:nth-child(1) > div > div.body.collapse.show > div.choices-container.justify-content-start > div > label > div > p-radiobutton",
     manualEntry:
       "#content > div > app-applicant-add > app-data-entry-method > div > app-main-card > div > div.body.collapse.show > div.choices-container.justify-content-start > div:nth-child(1) > label > div > p-radiobutton > div > div.p-radiobutton-box",
     controllerHeader:

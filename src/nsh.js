@@ -499,7 +499,7 @@ async function installNshSessionControls() {
       fixedTopFullWidth: true,
       mountId: "hajonsoft-eagle-nsh-session",
       alert:
-        "Disconnect leaves Chrome open. Rerun the same Eagle command with --nsh-external-chrome to resume on this page. | فصل الاتصال يُبقي Chrome مفتوحًا. أعد تشغيل الأمر نفسه مع --nsh-external-chrome لاستئناف العمل على هذه الصفحة.",
+        "Disconnect leaves Chrome open. Rerun the same Eagle command to resume on this page. | فصل الاتصال يُبقي Chrome مفتوحًا. أعد تشغيل الأمر نفسه لاستئناف العمل على هذه الصفحة.",
       buttons: [
         {
           name: "disconnect",

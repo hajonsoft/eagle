@@ -1,1 +1,1 @@
-async function handler({page:_0x2b71b8,defaultDomain:_0x5eb673}){await _0x2b71b8['goto'](_0x5eb673+'/umrah/mutamer/mutamer-list');}module['exports']={'handler':handler};
+async function handler({page:_0x7ba545,defaultDomain:_0x282536}){await _0x7ba545['goto'](_0x282536+'/umrah/mutamer/mutamer-list');}module['exports']={'handler':handler};
