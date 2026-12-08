@@ -1,5 +1,6 @@
 const fs = require("fs");
 const path = require("path");
+const { spawn } = require("child_process");
 const puppeteer = require("puppeteer-extra");
 const os = require("os");
 const StealthPlugin = require("puppeteer-extra-plugin-stealth");
@@ -36,10 +37,24 @@ const kea = require("./lib/kea");
 const { array } = require("yargs");
 const { connect } = require("http2");
 
+const NSH_BUSY_SCRIPT_STUB = `(() => {
+  const noop = () => true;
+  window.onFetchStart = noop;
+  window.onFetchStop = noop;
+  window.isAjaxPending = () => false;
+  if (window.jQuery) {
+    window.jQuery(document).ajaxStart(noop);
+    window.jQuery(document).ajaxStop(noop);
+  }
+})();`;
+
 const MRZ_TD3_LINE_LENGTH = 44;
 
 let page;
 let browser;
+let externalChromeSession = false;
+// Reconnected Puppeteer Page objects must replace bindings from the old process.
+const exposedFunctionsByPage = new WeakMap();
 let lastHandledUrl = "";
 
 function resetLastHandledUrl() {
@@ -111,6 +126,166 @@ function getChromePath() {
 
   throw new Error(
     `Google Chrome not found. Checked: ${getSystemChromeCandidates().join(", ") || "no known locations for this platform"}`,
+  );
+}
+
+function readChromeDebuggingPort(activePortPath) {
+  try {
+    const port = fs.readFileSync(activePortPath, "utf8").split(/\r?\n/, 1)[0];
+    return isValidChromeDebuggingPort(port) ? port : null;
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+function isValidChromeDebuggingPort(port) {
+  return /^\d+$/.test(port) && Number(port) > 0 && Number(port) <= 65535;
+}
+
+function isNshConfiguredPage(pageUrl, config) {
+  const currentUrl = new URL(pageUrl);
+  const currentPath = currentUrl.pathname
+    .replace(/\/+$/, "")
+    .toLowerCase() || "/";
+  const normalizedPageUrl = pageUrl.toLowerCase();
+
+  return config.some(({ url, regex }) => {
+    if (typeof url === "string") {
+      const expectedUrl = new URL(url);
+      const expectedPath = expectedUrl.pathname
+        .replace(/\/+$/, "")
+        .toLowerCase() || "/";
+      return (
+        expectedUrl.origin === currentUrl.origin &&
+        expectedPath === currentPath
+      );
+    }
+    return (
+      typeof regex === "string" &&
+      new RegExp(regex.toLowerCase()).test(normalizedPageUrl)
+    );
+  });
+}
+
+async function connectToNshChrome(defaultViewport, chromePath, config) {
+  const userDataDir = path.join(os.homedir(), ".eagle-nsh-chrome");
+  const legacyProfilePath = getPath("nsh-chrome-profile");
+  fs.mkdirSync(userDataDir, { recursive: true, mode: 0o700 });
+  const connectToPort = (port) =>
+    puppeteer.connect({
+      browserURL: `http://127.0.0.1:${port}`,
+      defaultViewport,
+    });
+
+  const existingPorts = [
+    readChromeDebuggingPort(
+      path.join(userDataDir, "DevToolsActivePort"),
+    ),
+    readChromeDebuggingPort(
+      path.join(legacyProfilePath, "DevToolsActivePort"),
+    ),
+  ];
+  const configuredPortArg = process.argv.find((arg) =>
+    arg.startsWith("--nsh-chrome-port="),
+  );
+  const configuredPort = configuredPortArg?.slice("--nsh-chrome-port=".length);
+  if (configuredPortArg && !isValidChromeDebuggingPort(configuredPort)) {
+    throw new Error(
+      `Invalid --nsh-chrome-port value: ${configuredPort}. Expected a port from 1 to 65535.`,
+    );
+  }
+  const portsToCheck = [
+    configuredPort,
+    ...existingPorts,
+    "9222",
+  ].filter(
+    (port, index, ports) =>
+      isValidChromeDebuggingPort(port) && ports.indexOf(port) === index,
+  );
+  let browserWithoutMatchingTab;
+
+  for (const port of portsToCheck) {
+    try {
+      console.log(`Checking for an NSH Chrome session on localhost:${port}.`);
+      const candidateBrowser = await connectToPort(port);
+      const pages = await candidateBrowser.pages();
+      if (
+        pages.some((candidate) =>
+          isNshConfiguredPage(candidate.url(), config),
+        )
+      ) {
+        browserWithoutMatchingTab?.disconnect();
+        console.log(`Connected to NSH Chrome on localhost:${port}.`);
+        return candidateBrowser;
+      }
+
+      if (browserWithoutMatchingTab) {
+        candidateBrowser.disconnect();
+      } else {
+        browserWithoutMatchingTab = candidateBrowser;
+      }
+    } catch (error) {
+      console.warn(
+        `Could not connect to NSH Chrome on localhost:${port}:`,
+        error.message,
+      );
+    }
+  }
+
+  browserWithoutMatchingTab?.disconnect();
+
+  const launchUrl =
+    config.find(({ name }) => name === "signup-step1")?.url ||
+    config.find(({ name }) => name === "login")?.url;
+  if (!launchUrl) {
+    throw new Error(
+      "Cannot start NSH Chrome: no page URL is configured for the NSH target.",
+    );
+  }
+
+  console.log("Starting system Chrome for the NSH external-Chrome session.");
+  const chromeProcess = spawn(
+    chromePath,
+    [
+      "--remote-debugging-address=127.0.0.1",
+      "--remote-debugging-port=9222",
+      `--user-data-dir=${userDataDir}`,
+      launchUrl,
+    ],
+    { detached: true, stdio: "ignore" },
+  );
+  let spawnError;
+  let exitError;
+  chromeProcess.once("error", (error) => {
+    spawnError = error;
+  });
+  chromeProcess.once("exit", (code, signal) => {
+    if (code !== 0 || signal) {
+      exitError = new Error(
+        `Chrome exited before its debugging endpoint was ready (code ${code}, signal ${signal}).`,
+      );
+    }
+  });
+  chromeProcess.unref();
+
+  const deadline = Date.now() + 15000;
+  let connectionError;
+  while (Date.now() < deadline) {
+    if (spawnError) throw spawnError;
+    if (exitError) throw exitError;
+
+    try {
+      return await connectToPort("9222");
+    } catch (error) {
+      connectionError = error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+
+  throw new Error(
+    "Timed out waiting for the NSH Chrome debugging endpoint.",
+    { cause: connectionError },
   );
 }
 
@@ -199,6 +374,10 @@ async function hardenPageFingerprint(currentPage) {
 }
 
 async function initPage(config, onContentLoaded, data) {
+  externalChromeSession = false;
+  const useExternalNshChrome =
+    data?.system?.name === "nsh" &&
+    process.argv.includes("--nsh-external-chrome");
   const args = [
     "--disable-web-security",
     "--disable-features=IsolateOrigins,site-per-process",
@@ -208,7 +387,7 @@ async function initPage(config, onContentLoaded, data) {
 
   const isCloudRun = Boolean(data?.info?.caravan?.startsWith("CLOUD_"));
   const isNskSystem = data?.system?.name === "nsk";
-  if (!isCloudRun) {
+  if (!isCloudRun && !useExternalNshChrome) {
     args.push("--incognito");
   }
 
@@ -342,6 +521,14 @@ async function initPage(config, onContentLoaded, data) {
   const shouldUseHeadless = isVisualHeadless
     ? false
     : !global.debug && (isCloudRun || isHeadless);
+  if (
+    useExternalNshChrome &&
+    (isCloudRun || isHeadless || isVisualHeadless || global.headless)
+  ) {
+    throw new Error(
+      "--nsh-external-chrome requires a visible, non-cloud NSH run.",
+    );
+  }
 
   console.log(
     `Browser mode: ${shouldUseHeadless ? "headless" : "visible"}` +
@@ -374,8 +561,9 @@ async function initPage(config, onContentLoaded, data) {
     }
   }
 
-  const chromeExecutablePath =
-    launchOptions.executablePath || puppeteer.executablePath();
+  const chromeExecutablePath = useExternalNshChrome
+    ? getChromePath()
+    : launchOptions.executablePath || puppeteer.executablePath();
   const chromeExecutableExists = fs.existsSync(chromeExecutablePath);
   if (chromeExecutableExists) {
     console.log(`✅ Chrome executable found: ${chromeExecutablePath}`);
@@ -384,43 +572,99 @@ async function initPage(config, onContentLoaded, data) {
     logChromeInstallInstructions(chromeExecutablePath);
   }
 
-  try {
-    browser = await puppeteer.launch(launchOptions);
-  } catch (error) {
-    const chromeMissing =
-      /could not find (?:chrome|chromium)|(?:chrome|chromium).*(?:not found|does not exist|missing)|executable.*(?:not found|does not exist|missing)/i.test(
-        error?.message || String(error),
-      );
-    if (chromeMissing) {
-      if (chromeExecutableExists) {
-        console.log("Puppeteer could not find a usable Chrome executable.");
-        logChromeInstallInstructions(chromeExecutablePath);
-      }
-      throw error;
-    }
-
-    if (shouldUseHeadless) {
-      console.log(
-        "Headless=new launch failed, retrying with legacy headless:",
-        error.message,
-      );
-      launchOptions.headless = true;
+  if (useExternalNshChrome) {
+    browser = await connectToNshChrome(
+      defaultViewport,
+      chromeExecutablePath,
+      config,
+    );
+    externalChromeSession = true;
+    console.log("Connected to external NSH Chrome.");
+  } else {
+    try {
       browser = await puppeteer.launch(launchOptions);
-    } else {
-      throw error;
+    } catch (error) {
+      const chromeMissing =
+        /could not find (?:chrome|chromium)|(?:chrome|chromium).*(?:not found|does not exist|missing)|executable.*(?:not found|does not exist|missing)/i.test(
+          error?.message || String(error),
+        );
+      if (chromeMissing) {
+        if (chromeExecutableExists) {
+          console.log("Puppeteer could not find a usable Chrome executable.");
+          logChromeInstallInstructions(chromeExecutablePath);
+        }
+        throw error;
+      }
+
+      if (shouldUseHeadless) {
+        console.log(
+          "Headless=new launch failed, retrying with legacy headless:",
+          error.message,
+        );
+        launchOptions.headless = true;
+        browser = await puppeteer.launch(launchOptions);
+      } else {
+        throw error;
+      }
     }
   }
   const allPages = await browser.pages();
   console.log("All open pages:", allPages.map((p) => p.url()));
-  page = allPages[0];
-  console.log(page.url());
+  if (externalChromeSession) {
+    page = allPages.find((candidate) =>
+      isNshConfiguredPage(candidate.url(), config),
+    );
+    if (!page) {
+      console.error(
+        "No configured NSH page tab found in the connected Chrome. A regular Chrome window cannot be attached unless remote debugging is enabled; use --nsh-chrome-port=PORT for a custom debugging port. Chrome will remain open.",
+      );
+      browser.disconnect();
+      process.exit(1);
+      return;
+    }
+  } else {
+    page = allPages[0];
+  }
   if (!page) {
     console.log("No existing page found, opening a new page.");
     process.exit(1);
+    return;
+  }
+  console.log(page.url());
+  if (data?.system?.name === "nsh") {
+    await page.setRequestInterception(true);
+    page.on("request", (request) => {
+      if (request.url().includes("site.busy.js")) {
+        return request.respond({
+          status: 200,
+          contentType: "application/javascript",
+          body: NSH_BUSY_SCRIPT_STUB,
+        });
+      }
+      return request.continue();
+    });
+    await page.evaluateOnNewDocument(() => {
+      const style = document.createElement("style");
+      style.textContent = ".loading-overlay { display: none !important; }";
+      const appendStyle = () => {
+        if (!document.documentElement) return false;
+        document.documentElement.appendChild(style);
+        return true;
+      };
+
+      if (!appendStyle()) {
+        const observer = new MutationObserver((_, observer) => {
+          if (appendStyle()) observer.disconnect();
+        });
+        observer.observe(document, { childList: true });
+      }
+    });
+    await page.addStyleTag({
+      content: ".loading-overlay { display: none !important; }",
+    });
   }
   await page.bringToFront();
   await hardenPageFingerprint(page);
-
   let routeWatcherTimer = null;
   let routeDispatchInFlight = false;
   let routeDispatchPending = false;
@@ -660,9 +904,17 @@ function findGorillaConfig(url, gorillaConfigsString) {
     return;
   }
   const lowerUrl = url?.toLowerCase();
-  let gorillaConfigs = "";
+  let gorillaConfigs = gorillaConfigsString;
   try {
-    gorillaConfigs = JSON.parse(gorillaConfigsString);
+    if (typeof gorillaConfigs === "string") {
+      gorillaConfigs = JSON.parse(gorillaConfigs);
+      if (
+        typeof gorillaConfigs === "string" &&
+        /^[\s]*[\[{]/.test(gorillaConfigs)
+      ) {
+        gorillaConfigs = JSON.parse(gorillaConfigs);
+      }
+    }
   } catch (e) {
     console.log(
       "Invalid Gorilla Script, skipping gorilla...",
@@ -671,12 +923,28 @@ function findGorillaConfig(url, gorillaConfigsString) {
     return;
   }
   if (!Array.isArray(gorillaConfigs)) {
-    return;
+    if (Array.isArray(gorillaConfigs?.gorillas)) {
+      gorillaConfigs = gorillaConfigs.gorillas;
+    } else if (Array.isArray(gorillaConfigs?.configs)) {
+      gorillaConfigs = gorillaConfigs.configs;
+    } else if (Array.isArray(gorillaConfigs?.actions)) {
+      gorillaConfigs = [gorillaConfigs];
+    } else {
+      return;
+    }
   }
 
   // Find the first matching gorilla configuration
   const matchedGorilla = gorillaConfigs.find((gorilla) => {
-    return RegExp(gorilla.regex).test(lowerUrl);
+    if (typeof gorilla?.regex !== "string" || !gorilla.regex) {
+      return false;
+    }
+    try {
+      return RegExp(gorilla.regex).test(lowerUrl);
+    } catch (error) {
+      console.error("Invalid Gorilla regex; skipping configuration", error);
+      return false;
+    }
   });
   if (matchedGorilla) {
     infoMessage(
@@ -1141,7 +1409,13 @@ async function controller(page, structure, travellers) {
             mount.style.width = "100vw";
             mount.style.boxSizing = "border-box";
             mount.style.pointerEvents = "auto";
-            document.body.appendChild(mount);
+            const mountParent = document.body || document.documentElement;
+            if (!mountParent) {
+              throw new Error(
+                "Cannot mount floating commander before the document is ready"
+              );
+            }
+            mountParent.appendChild(mount);
           }
 
           mount.innerHTML = renderedHtml;
@@ -1184,6 +1458,12 @@ async function controller(page, structure, travellers) {
 }
 
 async function ensureExposedFunction(page, name, action) {
+  let exposedFunctions = exposedFunctionsByPage.get(page);
+  if (!exposedFunctions) {
+    exposedFunctions = new Set();
+    exposedFunctionsByPage.set(page, exposedFunctions);
+  }
+
   const bindingState = await page.evaluate((functionName) => {
     return {
       publicFunction: typeof globalThis[functionName] === "function",
@@ -1192,7 +1472,11 @@ async function ensureExposedFunction(page, name, action) {
     };
   }, name);
 
-  if (bindingState.publicFunction && bindingState.puppeteerBinding) {
+  if (
+    bindingState.publicFunction &&
+    bindingState.puppeteerBinding &&
+    exposedFunctions.has(name)
+  ) {
     return false;
   }
 
@@ -1215,6 +1499,7 @@ async function ensureExposedFunction(page, name, action) {
     await page.removeExposedFunction(name);
     await page.exposeFunction(name, action);
   }
+  exposedFunctions.add(name);
   return true;
 }
 
@@ -1264,87 +1549,430 @@ async function handleCloseClick() {
   }
 }
 async function commander(page, structure, travellers) {
-  if (global.headless) {
+  const isVisualHeadless =
+    global.visualHeadless || process.argv.includes("--visualHeadless");
+  if (global.headless && !isVisualHeadless && !global.debug) {
     return;
   }
-  if (
-    !structure.controller ||
-    !structure.controller.selector ||
-    !structure.controller.action
-  ) {
+  const controller = structure?.controller;
+  if (!controller || (!controller.selector && !controller.fixedTopFullWidth)) {
     return;
   }
 
   try {
-    await page.waitForSelector(structure.controller.selector, {
-      timeout: 0,
-    });
-    const controllerHandleMethod = `handleEagle${
-      structure.controller.name || "Budgie"
-    }Click`;
-    const isLoop = fs.existsSync(getPath("loop.txt"));
+    const additionalButtons =
+      controller.buttons === undefined ? [] : controller.buttons;
+    if (!Array.isArray(additionalButtons)) {
+      throw new TypeError("Commander controller.buttons must be an array");
+    }
+    const additionalSelectors =
+      controller.selectors === undefined ? [] : controller.selectors;
+    if (!Array.isArray(additionalSelectors)) {
+      throw new TypeError("Commander controller.selectors must be an array");
+    }
 
-    const htmlFileName = path.join(__dirname, "assets", "commander.html");
-    const html = fs.readFileSync(htmlFileName, "utf8");
+    if (controller.action != null && typeof controller.action !== "function") {
+      throw new TypeError("Commander controller.action must be a function");
+    }
+    const buttonConfigs =
+      typeof controller.action === "function"
+        ? [
+            {
+              ...controller,
+              name: controller.name || "Budgie",
+              action: controller.action,
+            },
+          ]
+        : [];
+    buttonConfigs.push(
+      ...additionalButtons.map((button, index) => ({
+        ...button,
+        name: button.name || `Additional${index + 1}`,
+        workingTitle: button.workingTitle || controller.workingTitle,
+        completedTitle: button.completedTitle || controller.completedTitle,
+        errorTitle: button.errorTitle || controller.errorTitle,
+        repeatable: button.repeatable ?? controller.repeatable,
+      })),
+    );
+    if (buttonConfigs.some((button) => typeof button.action !== "function")) {
+      throw new TypeError("Every commander button must provide an action");
+    }
 
-    await page.evaluate(
-      (params) => {
-        const structureParam = params[0];
-        const controller = structureParam.controller;
-        const container = document.querySelector(controller.selector);
-        const alertText = controller.alert;
-        const handleMethodName = params[1];
-        const htmlContent = params[3]
-          .replace(/{direction}/, controller.leftAlign ? "direction: rtl;" : "")
-          .replace(
-            /{structureParam+controller_name}/,
-            params[0].controller.name,
-          )
-          .replace(/{handleMethodName}/, handleMethodName)
-          .replace(/{alert}/, alertText || "")
-          .replace(
-            /{title}/g,
-            structureParam.controller.title +
-              " " +
-              structureParam.controller.arabicTitle,
-          )
-          .replace(
-            /{workingTitle}/g,
-            controller.workingTitle || "Working... | جارٍ التنفيذ...",
-          )
-          .replace(
-            /{completedTitle}/g,
-            controller.completedTitle || "Done | اكتمل",
-          )
-          .replace(
-            /{errorTitle}/g,
-            controller.errorTitle || "Failed; retry | فشل التنفيذ؛ أعد المحاولة",
-          );
-        container.outerHTML = controller.keepOriginalElement
-          ? `<div>${container.outerHTML}${htmlContent}</div>`
-          : htmlContent;
-      },
-      [structure, controllerHandleMethod, isLoop, html],
-    );
-    const isExposed = await page.evaluate(
-      (p) => window[p],
-      controllerHandleMethod,
-    );
-    if (!isExposed) {
-      await page.exposeFunction(controllerHandleMethod, (...args) =>
-        withBusyCursor(page, () => structure.controller.action(...args)),
+    if (controller.fixedTopFullWidth) {
+      await page.waitForFunction(
+        () => Boolean(document.documentElement),
+        { timeout: 30000 },
+      );
+    } else {
+      await page.waitForSelector(controller.selector, {
+        timeout: 0,
+      });
+      const additionalSelectorsToWait = [
+        ...additionalSelectors,
+        ...buttonConfigs.slice(1).map((button) => button.selector),
+      ].filter((selector) => typeof selector === "string" && selector);
+      await Promise.all(
+        additionalSelectorsToWait.map((selector) =>
+          page.waitForSelector(selector, { timeout: 0 }),
+        ),
       );
     }
 
-    const isCloseBrowserExposed = await page.evaluate(
-      (p) => window[p],
-      "closeBrowser",
+    const commanderName = controller.name || "Budgie";
+    const commanderRootId = `hajonsoft-commander-${commanderName.replace(
+      /[^a-zA-Z0-9_-]/g,
+      "-",
+    )}`;
+    const renderedButtons = buttonConfigs.map((button, index) => {
+      const handleMethodName =
+        index === 0
+          ? `handleEagle${commanderName}Click`
+          : `handleEagle${commanderName}${button.name}${index}Click`;
+      return {
+        handleMethodName,
+        title: button.title || button.name,
+        arabicTitle: button.arabicTitle || "",
+        workingTitle:
+          button.workingTitle || "Working... | جارٍ التنفيذ...",
+        completedTitle: button.completedTitle || "Done | اكتمل",
+        errorTitle:
+          button.errorTitle || "Failed; retry | فشل التنفيذ؛ أعد المحاولة",
+        confirmationMessage: button.confirmationMessage || "",
+        arabicConfirmationMessage: button.arabicConfirmationMessage || "",
+        cancelledTitle: button.cancelledTitle || "Cancelled | تم الإلغاء",
+        displayResult: Boolean(button.displayResult),
+        repeatable: Boolean(button.repeatable),
+        action: button.action,
+      };
+    });
+
+    for (const [index, button] of renderedButtons.entries()) {
+      const action = buttonConfigs[index].action;
+      await ensureExposedFunction(page, button.handleMethodName, (...args) =>
+        withBusyCursor(page, () => action(...args)),
+      );
+    }
+    await ensureExposedFunction(page, "closeBrowser", closeBrowser);
+
+    const htmlFileName = path.join(__dirname, "assets", "commander.html");
+    const html = fs.readFileSync(htmlFileName, "utf8");
+    const controllerUi = {
+      selector: controller.selector,
+      fixedTopFullWidth: Boolean(controller.fixedTopFullWidth),
+      mountId: controller.mountId,
+      keepOriginalElement: Boolean(controller.keepOriginalElement),
+      leftAlign: Boolean(controller.leftAlign),
+      alert: controller.alert || "",
+    };
+
+    const diagnostics = await page.evaluate(
+      (params) => {
+        const [controller, rootId, template, buttons] = params;
+        const container =
+          controller.fixedTopFullWidth || !controller.selector
+            ? null
+            : document.querySelector(controller.selector);
+        const htmlContent = template
+          .replace(/{direction}/, controller.leftAlign ? "direction: rtl;" : "")
+          .replace(/{alert}/g, "")
+          .replace(/{commanderName}/g, rootId)
+          .replace(/{commanderRootId}/g, rootId);
+        if (controller.fixedTopFullWidth) {
+          const mountId =
+            controller.mountId || "hajonsoft-eagle-fixed-commander";
+          let mount = document.getElementById(mountId);
+          if (!mount) {
+            mount = document.createElement("div");
+            mount.id = mountId;
+            mount.style.position = "fixed";
+            mount.style.top = "0";
+            mount.style.left = "0";
+            mount.style.right = "0";
+            mount.style.zIndex = "2147483647";
+            mount.style.width = "100vw";
+            mount.style.boxSizing = "border-box";
+            mount.style.pointerEvents = "auto";
+            const mountParent = document.body || document.documentElement;
+            if (!mountParent) {
+              throw new Error(
+                "Cannot mount floating commander before the document is ready",
+              );
+            }
+            mountParent.appendChild(mount);
+          }
+          mount.innerHTML = htmlContent;
+        } else {
+          if (!container) {
+            throw new Error(
+              `Commander mount selector not found: ${controller.selector}`,
+            );
+          }
+          container.outerHTML = controller.keepOriginalElement
+            ? `<div>${container.outerHTML}${htmlContent}</div>`
+            : htmlContent;
+        }
+
+        const commanderRoot = document.getElementById(rootId);
+        if (!commanderRoot) {
+          throw new Error("Commander root element was not rendered");
+        }
+        const buttonContainer = commanderRoot.querySelector(
+          "#hajonsoft-commander-buttons",
+        );
+        if (!buttonContainer) {
+          throw new Error("Commander button container was not rendered");
+        }
+        const status = commanderRoot.nextElementSibling;
+        if (status) {
+          status.textContent = controller.alert || "";
+        }
+        for (const buttonConfig of buttons) {
+          const button = document.createElement("button");
+          button.className = "hover-button";
+          button.type = "button";
+          button.textContent = [buttonConfig.title, buttonConfig.arabicTitle]
+            .filter(Boolean)
+            .join(" | ");
+          button.style.cssText =
+            "background-color:#c8e6c9;color:#1b5e20;min-width:6rem;padding:.75rem 1rem;margin:0 .5rem;border-radius:8px;font-size:1.1rem";
+          button.addEventListener("click", async () => {
+            const originalText = button.textContent;
+            try {
+              if (
+                buttonConfig.confirmationMessage ||
+                buttonConfig.arabicConfirmationMessage
+              ) {
+                const confirmationPanel = commanderRoot.parentElement.querySelector(
+                  "#hajonsoft-commander-confirmation",
+                );
+                const confirmationMessage = confirmationPanel?.querySelector(
+                  "#hajonsoft-commander-confirmation-message",
+                );
+                const confirmButton = confirmationPanel?.querySelector(
+                  "#hajonsoft-commander-confirm",
+                );
+                const cancelButton = confirmationPanel?.querySelector(
+                  "#hajonsoft-commander-cancel",
+                );
+                if (
+                  !confirmationPanel ||
+                  !confirmationMessage ||
+                  !confirmButton ||
+                  !cancelButton
+                ) {
+                  throw new Error(
+                    "Commander confirmation controls are missing",
+                  );
+                }
+
+                confirmationMessage.textContent = [
+                  buttonConfig.confirmationMessage,
+                  buttonConfig.arabicConfirmationMessage,
+                ]
+                  .filter(Boolean)
+                  .join(" | ");
+                confirmationPanel.style.display = "flex";
+                confirmButton.focus();
+                const actionButtons = Array.from(
+                  buttonContainer.querySelectorAll("button"),
+                );
+                actionButtons.forEach((actionButton) => {
+                  actionButton.disabled = true;
+                });
+                const confirmed = await new Promise((resolve) => {
+                  confirmButton.onclick = () => resolve(true);
+                  cancelButton.onclick = () => resolve(false);
+                });
+                confirmationPanel.style.display = "none";
+                confirmButton.onclick = null;
+                cancelButton.onclick = null;
+                actionButtons.forEach((actionButton) => {
+                  actionButton.disabled = false;
+                });
+                button.focus();
+                if (!confirmed) {
+                  if (status) {
+                    status.textContent = buttonConfig.cancelledTitle;
+                  }
+                  return;
+                }
+              }
+
+              button.disabled = true;
+              button.textContent = buttonConfig.workingTitle;
+              if (status) {
+                status.textContent = buttonConfig.workingTitle;
+              }
+              const actionResult = await window[buttonConfig.handleMethodName]();
+              if (
+                status &&
+                buttonConfig.displayResult &&
+                typeof actionResult === "string"
+              ) {
+                status.textContent = actionResult;
+                status.scrollTop = 0;
+              } else if (status) {
+                status.textContent = buttonConfig.completedTitle;
+              }
+              if (buttonConfig.repeatable) {
+                button.disabled = false;
+                button.textContent = originalText;
+              } else {
+                button.textContent = buttonConfig.completedTitle;
+              }
+            } catch (error) {
+              button.disabled = false;
+              button.textContent = originalText;
+              if (status) {
+                status.textContent = buttonConfig.errorTitle;
+              }
+              console.error("Commander action failed", error);
+            }
+          });
+          buttonContainer.appendChild(button);
+        }
+
+        if (!controller.fixedTopFullWidth) {
+          return null;
+        }
+
+        const mountId =
+          controller.mountId || "hajonsoft-eagle-fixed-commander";
+        const mount = document.getElementById(mountId);
+        const rootBounds = commanderRoot.getBoundingClientRect();
+        const rootStyle = getComputedStyle(commanderRoot);
+        const commanderVisible =
+          commanderRoot.isConnected &&
+          rootBounds.width > 0 &&
+          rootBounds.height > 0 &&
+          rootStyle.display !== "none" &&
+          rootStyle.visibility !== "hidden" &&
+          Number(rootStyle.opacity) > 0;
+        let mountAnchorFound = null;
+        if (controller.selector) {
+          try {
+            mountAnchorFound = Boolean(
+              document.querySelector(controller.selector),
+            );
+          } catch {
+            mountAnchorFound = false;
+          }
+        }
+
+        const probeElement =
+          commanderRoot.querySelector("button") || commanderRoot;
+        const commanderButtons = Array.from(
+          buttonContainer.querySelectorAll("button"),
+        );
+        const buttonDetails = commanderButtons.map((button) => {
+          const bounds = button.getBoundingClientRect();
+          const style = getComputedStyle(button);
+          return {
+            label: button.textContent,
+            visible:
+              bounds.width > 0 &&
+              bounds.height > 0 &&
+              style.display !== "none" &&
+              style.visibility !== "hidden" &&
+              Number(style.opacity) > 0,
+          };
+        });
+        const probeBounds = probeElement.getBoundingClientRect();
+        const probeX = Math.max(
+          0,
+          Math.min(window.innerWidth - 1, probeBounds.left + probeBounds.width / 2),
+        );
+        const probeY = Math.max(
+          0,
+          Math.min(window.innerHeight - 1, probeBounds.top + probeBounds.height / 2),
+        );
+        const topElement = document.elementFromPoint(probeX, probeY);
+        let blockingElement = null;
+        if (mount && topElement && !mount.contains(topElement)) {
+          const style = getComputedStyle(topElement);
+          const className =
+            typeof topElement.className === "string"
+              ? topElement.className
+              : topElement.getAttribute("class") || "";
+          let source = "";
+          const sourceAttribute = topElement.getAttribute("src");
+          if (sourceAttribute) {
+            try {
+              const sourceUrl = new URL(sourceAttribute, location.href);
+              source = `${sourceUrl.hostname}${sourceUrl.pathname}`;
+            } catch {}
+          }
+          const marker =
+            `${topElement.tagName} ${topElement.id} ${className} ${source}`.toLowerCase();
+          blockingElement = {
+            tagName: topElement.tagName.toLowerCase(),
+            id: topElement.id,
+            className: className.slice(0, 160),
+            position: style.position,
+            zIndex: style.zIndex,
+            source,
+            likelyWaitingRoom:
+              /cloudflare|cf-|challenge|waiting.?room/.test(marker),
+          };
+        }
+
+        return {
+          documentReadyState: document.readyState,
+          bodyAvailable: Boolean(document.body),
+          mountConnected: Boolean(mount?.isConnected),
+          commanderVisible,
+          buttonCount: buttonDetails.length,
+          visibleButtonCount: buttonDetails.filter((button) => button.visible)
+            .length,
+          buttonLabels: buttonDetails.map((button) => button.label),
+          mountSelector: controller.selector || null,
+          mountAnchorFound,
+          blockingElement,
+        };
+      },
+      [
+        controllerUi,
+        commanderRootId,
+        html,
+        renderedButtons.map(
+          ({ action, ...buttonConfig }) => buttonConfig,
+        ),
+      ],
     );
-    if (!isCloseBrowserExposed) {
-      await page.exposeFunction("closeBrowser", closeBrowser);
+    if (controller.fixedTopFullWidth && diagnostics) {
+      console.log("[COMMANDER] Floating commander DOM status", diagnostics);
+      if (!diagnostics.mountConnected || !diagnostics.commanderVisible) {
+        console.error("[COMMANDER] Floating commander is not visible", diagnostics);
+      }
+      if (diagnostics.mountAnchorFound === false) {
+        console.warn(
+          "[COMMANDER] Mount selector was absent; used the document-level floating mount",
+          diagnostics.mountSelector,
+        );
+      }
+      if (diagnostics.blockingElement) {
+        console.warn(
+          "[COMMANDER] Commander button is covered by a page overlay",
+          diagnostics.blockingElement,
+        );
+      }
     }
   } catch (err) {
-    console.log(err);
+    console.error("[COMMANDER] Failed to render commander", err);
+    try {
+      const documentStatus = await page.evaluate(() => ({
+        url: location.href,
+        readyState: document.readyState,
+        bodyAvailable: Boolean(document.body),
+        documentElementAvailable: Boolean(document.documentElement),
+      }));
+      console.error("[COMMANDER] DOM status after render failure", documentStatus);
+    } catch (diagnosticError) {
+      console.error(
+        "[COMMANDER] Page DOM unavailable for render diagnostics",
+        diagnosticError,
+      );
+    }
   }
 }
 
@@ -1795,6 +2423,17 @@ function endCase(name) {
   const regEx = new RegExp(`${name}[_-]only`);
   if (process.argv.some((arg) => regEx.test(arg))) {
     browser.disconnect();
+  }
+}
+
+function notifyExternalChromeReady() {
+  if (
+    externalChromeSession &&
+    process.env.EAGLE_NSH_RESTART_CHILD === "1" &&
+    typeof process.send === "function"
+  ) {
+    process.send({ type: "nsh-external-chrome-ready" });
+    delete process.env.EAGLE_NSH_RESTART_CHILD;
   }
 }
 
@@ -2842,6 +3481,8 @@ module.exports = {
   controller,
   commander,
   initPage,
+  isExternalChromeSession: () => externalChromeSession,
+  notifyExternalChromeReady,
   useCounter,
   commitFile,
   captchaClick,

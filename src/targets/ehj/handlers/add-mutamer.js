@@ -1,1 +1,1 @@
-const {SELECTORS}=require('../selectors');async function handler({page:_0x490091}){await _0x490091['waitForSelector'](SELECTORS['addMutamer']['chooseFileButton']);}module['exports']={'handler':handler};
+const {SELECTORS}=require('../selectors');async function handler({page:_0x31b9f0}){await _0x31b9f0['waitForSelector'](SELECTORS['addMutamer']['chooseFileButton']);}module['exports']={'handler':handler};

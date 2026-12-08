@@ -1,1 +1,1 @@
-async function handler({currentPage:_0x4ca511}){await _0x4ca511['goto']('https://services.ksavisa.sa/SmartForm');}module['exports']={'handler':handler};
+async function handler({currentPage:_0x2e0210}){await _0x2e0210['goto']('https://services.ksavisa.sa/SmartForm');}module['exports']={'handler':handler};

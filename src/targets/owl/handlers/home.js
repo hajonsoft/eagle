@@ -1,1 +1,1 @@
-const {loginUrl}=require('../knowledge');async function handler({page:_0x519044}){await _0x519044['goto'](loginUrl,{'waitUntil':'domcontentloaded'});}module['exports']={'handler':handler};
+const {loginUrl}=require('../knowledge');async function handler({page:_0x1bf3b7}){await _0x1bf3b7['goto'](loginUrl,{'waitUntil':'domcontentloaded'});}module['exports']={'handler':handler};

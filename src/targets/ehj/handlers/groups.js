@@ -1,1 +1,1 @@
-const {SELECTORS}=require('../selectors');async function handler({page:_0x26e87e}){await _0x26e87e['waitForSelector'](SELECTORS['groupList']['newGroupButton']),await _0x26e87e['click'](SELECTORS['groupList']['newGroupButton']);}module['exports']={'handler':handler};
+const {SELECTORS}=require('../selectors');async function handler({page:_0x43b933}){await _0x43b933['waitForSelector'](SELECTORS['groupList']['newGroupButton']),await _0x43b933['click'](SELECTORS['groupList']['newGroupButton']);}module['exports']={'handler':handler};

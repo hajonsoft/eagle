@@ -5,6 +5,7 @@ const StealthPlugin = require("puppeteer-extra-plugin-stealth");
 puppeteer.use(StealthPlugin());
 const fs = require("fs");
 const path = require("path");
+const crypto = require("crypto");
 const util = require("./util");
 const { getPath } = require("./lib/getPath");
 const { isEnglishOnly } = require("./lib/language");
@@ -49,6 +50,7 @@ let counter = 0;
 let emailAddress;
 let telephoneNumber;
 let manualMode;
+let nshSessionActionPending = false;
 const verifyClicked = {};
 const loginRetries = {};
 const clicked = {};
@@ -388,7 +390,10 @@ async function send(sendData) {
     return onContentLoaded(res);
   }, data);
   await installTurnstileCapture(page);
-  await page.goto(URLS.HOME);
+  if ((await page.url()) === "about:blank") {
+    await page.goto(URLS.HOME, { waitUntil: "domcontentloaded" });
+  }
+  util.notifyExternalChromeReady();
 }
 let timeoutId;
 const MAX_WAIT_TIME_MS = 600000;
@@ -414,16 +419,28 @@ function readSubmissionGorilla() {
     return;
   }
   try {
-    const gorillaJSON = JSON.parse(data.system.gorillaScript);
+    let gorillaJSON =
+      typeof data.system.gorillaScript === "string"
+        ? JSON.parse(data.system.gorillaScript)
+        : data.system.gorillaScript;
+    if (
+      typeof gorillaJSON === "string" &&
+      /^[\s]*[\[{]/.test(gorillaJSON)
+    ) {
+      gorillaJSON = JSON.parse(gorillaJSON);
+    }
     if (gorillaJSON?.disabled) {
       return;
     }
     global.submissionGorilla = gorillaJSON;
     console.log("submission gorilla loaded", global.submissionGorilla);
-  } catch (error) { }
+  } catch (error) {
+    console.error("Invalid Gorilla Script; skipping Gorilla actions", error);
+  }
 }
 async function onContentLoaded(res) {
   await installTurnstileCapture(page);
+  await installNshSessionControls();
   clearTimeout(timeoutId);
   timeoutId = setTimeout(handleTimeout, MAX_WAIT_TIME_MS);
   counter = util.useCounter(counter);
@@ -471,12 +488,147 @@ async function onContentLoaded(res) {
   }
 }
 
+async function installNshSessionControls() {
+  if (!util.isExternalChromeSession()) return;
+
+  await util.commander(page, {
+    controller: {
+      name: "nshExternalChromeSession",
+      title: "NSH Chrome session",
+      arabicTitle: "جلسة Chrome - نسك",
+      fixedTopFullWidth: true,
+      mountId: "hajonsoft-eagle-nsh-session",
+      alert:
+        "Disconnect leaves Chrome open. Rerun the same Eagle command with --nsh-external-chrome to resume on this page. | فصل الاتصال يُبقي Chrome مفتوحًا. أعد تشغيل الأمر نفسه مع --nsh-external-chrome لاستئناف العمل على هذه الصفحة.",
+      buttons: [
+        {
+          name: "disconnect",
+          title: "Disconnect",
+          arabicTitle: "قطع الاتصال",
+          displayResult: true,
+          action: async () => {
+            if (nshSessionActionPending) {
+              return "Disconnect already pending. | يجري فصل الاتصال بالفعل.";
+            }
+            nshSessionActionPending = true;
+            setTimeout(() => {
+              page.browser().disconnect();
+              process.exit(0);
+            }, 750);
+            return "Disconnecting. Chrome will stay open. | جارٍ فصل الاتصال. سيظل Chrome مفتوحًا.";
+          },
+        },
+        {
+          name: "restart",
+          title: "Restart automation",
+          arabicTitle: "إعادة تشغيل الأتمتة",
+          displayResult: true,
+          action: async () => {
+            if (nshSessionActionPending) {
+              return "Restart already pending. | تجري إعادة التشغيل بالفعل.";
+            }
+            nshSessionActionPending = true;
+            setTimeout(() => {
+              let restartAccepted = false;
+              let failureReported = false;
+              const restartProcess = childProcess.spawn(
+                process.execPath,
+                [...process.execArgv, ...process.argv.slice(1)],
+                {
+                  cwd: process.cwd(),
+                  env: {
+                    ...process.env,
+                    EAGLE_NSH_RESTART_CHILD: "1",
+                  },
+                  detached: true,
+                  stdio: ["ignore", "ignore", "ignore", "ipc"],
+                },
+              );
+              const reportFailure = (error) => {
+                if (restartAccepted || failureReported) return;
+                failureReported = true;
+                nshSessionActionPending = false;
+                console.error("Could not restart NSH automation:", error);
+              };
+
+              restartProcess.on("message", (message) => {
+                if (message?.type !== "nsh-external-chrome-ready") return;
+                restartAccepted = true;
+                page.browser().disconnect();
+                process.exit(0);
+              });
+              restartProcess.once("error", reportFailure);
+              restartProcess.once("exit", (code, signal) => {
+                reportFailure(
+                  new Error(
+                    `Restart process exited before reconnecting (code ${code}, signal ${signal}).`,
+                  ),
+                );
+              });
+              restartProcess.unref();
+            }, 750);
+            return "Restarting automation on this page. | جارٍ إعادة تشغيل الأتمتة على هذه الصفحة.";
+          },
+        },
+      ],
+    },
+  });
+}
+
 // TODO: Refactor instead of a big switch case, see what other options you could utilize.
 async function pageContentHandler(currentConfig) {
   const passenger = data.travellers[util.getSelectedTraveler()];
+  const cookieActions = getGorillaCookieActions();
+  const currentUrl = await page.url();
+  if (isNusukHomeUrl(currentUrl)) {
+    const primaryIndex = cookieActions.length
+      ? Math.max(
+          cookieActions.findIndex((action) => action.operation === "delete"),
+          0
+        )
+      : -1;
+    const primaryButton =
+      primaryIndex >= 0
+        ? createGorillaCookieButton(cookieActions[primaryIndex], primaryIndex)
+        : null;
+    const extraButtons = cookieActions.flatMap((action, index) =>
+      index === primaryIndex ? [] : [createGorillaCookieButton(action, index)]
+    );
+    if (cookieActions.length) {
+      console.log(
+        "[NSH] Adding Gorilla cookie commander",
+        cookieActions.map(({ operation, pattern }) => ({ operation, pattern }))
+      );
+    } else {
+      console.warn(
+        "[NSH] Showing Gorilla script diagnostic commander without buttons",
+        {
+          gorillaScriptPresent: Boolean(data.system.gorillaScript),
+          submissionGorillaIsArray: Array.isArray(global.submissionGorilla),
+        }
+      );
+    }
+    await util.commander(page, {
+      controller: {
+        selector: "#main-nav",
+        name: "gorillaCookieCommander",
+        title: primaryButton?.title || "Gorilla script diagnostic",
+        arabicTitle: primaryButton?.arabicTitle || "تشخيص نص Gorilla",
+        alert: primaryButton
+          ? "Cookie actions only run when you choose a button | لا تُنفّذ إجراءات ملفات الارتباط إلا عند اختيار زر"
+          : getGorillaScriptDiagnostic(),
+        fixedTopFullWidth: true,
+        mountId: "hajonsoft-eagle-gorilla-commander",
+        repeatable: true,
+        ...(primaryButton ? { action: primaryButton.action } : {}),
+        buttons: extraButtons,
+      },
+    });
+  }
+
   // TODO: Create configHandler function that checks if there is a controller and execute it, if screen shot is expected,
   // if a scroll is expected
-  if (currentConfig.controller) {
+  if (currentConfig.controller && currentConfig.name !== "home") {
     await util.controller(page, currentConfig, data.travellers);
   }
   if (currentConfig.focus) {
@@ -488,6 +640,9 @@ async function pageContentHandler(currentConfig) {
   }
   switch (currentConfig.name) {
     case "home":
+      if (currentConfig.controller) {
+        await util.controller(page, currentConfig, data.travellers);
+      }
       const leads = data.travellers.filter(
         (traveller) =>
           !traveller.isCompanion &&
@@ -511,6 +666,9 @@ async function pageContentHandler(currentConfig) {
             },
           },
         });
+      }
+      if (global.visualHeadless && cookieActions.length) {
+        break;
       }
       if (global.headless || global.visualHeadless) {
         // if (passenger.isCompanion) {
@@ -1675,6 +1833,446 @@ async function configureBeds(bedCount, passenger, selector) {
 }
 
 const gorillaMemory = {};
+function isNusukHomeUrl(url) {
+  try {
+    const currentUrl = new URL(url);
+    const homeUrl = new URL(URLS.HOME);
+    const home2Url = new URL(URLS.HOME2);
+    return (
+      currentUrl.origin === homeUrl.origin &&
+      [homeUrl.pathname, home2Url.pathname].some(
+        (pathname) => pathname.toLowerCase() === currentUrl.pathname.toLowerCase()
+      )
+    );
+  } catch {
+    return false;
+  }
+}
+
+function cookieNameMatchesPattern(name, pattern) {
+  const escapedPattern = pattern
+    .replace(/[.+?^${}()|[\]\\]/g, "\\$&")
+    .replace(/\*/g, ".*");
+  return new RegExp(`^${escapedPattern}$`).test(name);
+}
+
+function isNusukCookie(cookie) {
+  const domain = cookie.domain.replace(/^\./, "").toLowerCase();
+  return domain === "nusuk.sa" || domain.endsWith(".nusuk.sa");
+}
+
+function getMatchingNusukCookies(cookies, pattern) {
+  return cookies.filter(
+    (cookie) =>
+      isNusukCookie(cookie) &&
+      cookieNameMatchesPattern(cookie.name, pattern)
+  );
+}
+
+async function getNusukCookiesMatchingPattern(session, pattern) {
+  const { cookies } = await session.send("Network.getAllCookies");
+  return getMatchingNusukCookies(cookies, pattern);
+}
+
+function formatCookieTimeRemaining(remainingMilliseconds) {
+  if (remainingMilliseconds <= 0) {
+    return "0ms (expired)";
+  }
+
+  let remaining = Math.ceil(remainingMilliseconds);
+  const days = Math.floor(remaining / 86_400_000);
+  remaining %= 86_400_000;
+  const hours = Math.floor(remaining / 3_600_000);
+  remaining %= 3_600_000;
+  const minutes = Math.floor(remaining / 60_000);
+  remaining %= 60_000;
+  const seconds = Math.floor(remaining / 1_000);
+  const milliseconds = remaining % 1_000;
+  return `${days}d ${hours}h ${minutes}m ${seconds}s ${milliseconds}ms`;
+}
+
+function getCookieExpirationDisplay(cookie, now = Date.now()) {
+  if (cookie.session) {
+    return {
+      expires: "No fixed expiry (session cookie)",
+      remaining: "Not applicable",
+    };
+  }
+  if (!Number.isFinite(cookie.expires) || cookie.expires <= 0) {
+    return { expires: "Unknown", remaining: "Unknown" };
+  }
+
+  const expiresAt = cookie.expires * 1_000;
+  const expirationDate = new Date(expiresAt);
+  if (!Number.isFinite(expiresAt) || Number.isNaN(expirationDate.getTime())) {
+    return { expires: "Unknown", remaining: "Unknown" };
+  }
+
+  return {
+    expires: new Intl.DateTimeFormat(undefined, {
+      year: "numeric",
+      month: "short",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      fractionalSecondDigits: 3,
+    }).format(expirationDate),
+    remaining: formatCookieTimeRemaining(expiresAt - now),
+  };
+}
+
+async function inspectCookiesMatchingPattern(pattern) {
+  const session = await page.target().createCDPSession();
+  try {
+    const cookies = await getNusukCookiesMatchingPattern(session, pattern);
+    if (!cookies.length) {
+      return `Inspection complete. No Nusuk cookies match ${pattern}.`;
+    }
+
+    return [
+      `Inspection complete. Nusuk cookies matching ${pattern} ` +
+        `(${cookies.length}).`,
+      "Cookie values are redacted; only value length and metadata are shown.",
+      ...cookies.map((cookie) => {
+        const expiry = getCookieExpirationDisplay(cookie);
+        return [
+          `${cookie.name} (${cookie.domain}${cookie.path || "/"})`,
+          `value: [REDACTED; ${cookie.value.length} characters]`,
+          `Secure: ${Boolean(cookie.secure)}`,
+          `HttpOnly: ${Boolean(cookie.httpOnly)}`,
+          `SameSite: ${cookie.sameSite || "unspecified"}`,
+          `Expires (local time): ${expiry.expires}`,
+          `Time remaining: ${expiry.remaining}`,
+        ].join(" | ");
+      }),
+    ].join("\n");
+  } finally {
+    await session.detach();
+  }
+}
+
+async function deleteNusukCookies(session, pattern) {
+  const matchingCookies = await getNusukCookiesMatchingPattern(
+    session,
+    pattern
+  );
+  for (const cookie of matchingCookies) {
+    await session.send("Network.deleteCookies", {
+      name: cookie.name,
+      domain: cookie.domain,
+      path: cookie.path,
+      ...(cookie.partitionKey ? { partitionKey: cookie.partitionKey } : {}),
+    });
+  }
+  return matchingCookies;
+}
+
+async function deleteCookiesMatchingPattern(pattern) {
+  const session = await page.target().createCDPSession();
+  try {
+    const matchingCookies = await deleteNusukCookies(session, pattern);
+    const remainingMatches = await getNusukCookiesMatchingPattern(
+      session,
+      pattern
+    );
+    if (remainingMatches.length) {
+      throw new Error(
+        `Failed to delete ${remainingMatches.length} Nusuk cookie(s) matching ${pattern}`
+      );
+    }
+    console.log(
+      `[NSH] Deleted ${matchingCookies.length} Nusuk cookie(s) matching ${pattern}`
+    );
+    return matchingCookies.length;
+  } finally {
+    await session.detach();
+  }
+}
+
+function getCookieSnapshotPath(pattern) {
+  const patternHash = crypto
+    .createHash("sha256")
+    .update(pattern)
+    .digest("hex")
+    .slice(0, 16);
+  return getPath(`nsh-cookie-snapshot-${patternHash}.json`);
+}
+
+async function saveCookiesMatchingPattern(pattern) {
+  const session = await page.target().createCDPSession();
+  try {
+    const cookies = await getNusukCookiesMatchingPattern(session, pattern);
+    const snapshot = {
+      version: 1,
+      pattern,
+      savedAt: new Date().toISOString(),
+      cookies,
+    };
+    const snapshotPath = getCookieSnapshotPath(pattern);
+    fs.writeFileSync(snapshotPath, JSON.stringify(snapshot, null, 2), {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    fs.chmodSync(snapshotPath, 0o600);
+    console.log(
+      `[NSH] Saved ${cookies.length} Nusuk cookie(s) matching ${pattern}`
+    );
+    return cookies.length;
+  } finally {
+    await session.detach();
+  }
+}
+
+function toCookieRestoreParams(cookie) {
+  const params = {
+    name: cookie.name,
+    value: cookie.value,
+    domain: cookie.domain,
+    path: cookie.path || "/",
+    secure: Boolean(cookie.secure),
+    httpOnly: Boolean(cookie.httpOnly),
+  };
+  if (cookie.sameSite) params.sameSite = cookie.sameSite;
+  if (cookie.priority) params.priority = cookie.priority;
+  if (cookie.sameParty !== undefined) params.sameParty = cookie.sameParty;
+  if (cookie.partitionKey) params.partitionKey = cookie.partitionKey;
+  if (
+    !cookie.session &&
+    Number.isFinite(cookie.expires) &&
+    cookie.expires > 0
+  ) {
+    params.expires = cookie.expires;
+  }
+  return params;
+}
+
+async function restoreCookiesMatchingPattern(pattern) {
+  const snapshotPath = getCookieSnapshotPath(pattern);
+  if (!fs.existsSync(snapshotPath)) {
+    throw new Error(
+      `No saved Nusuk cookie snapshot exists for pattern ${pattern}`
+    );
+  }
+  const snapshot = JSON.parse(fs.readFileSync(snapshotPath, "utf8"));
+  if (
+    snapshot?.version !== 1 ||
+    snapshot.pattern !== pattern ||
+    !Array.isArray(snapshot.cookies) ||
+    snapshot.cookies.some(
+      (cookie) =>
+        !cookie ||
+        typeof cookie.name !== "string" ||
+        typeof cookie.value !== "string" ||
+        !isNusukCookie(cookie) ||
+        !cookieNameMatchesPattern(cookie.name, pattern)
+    )
+  ) {
+    throw new Error(`Invalid Nusuk cookie snapshot for pattern ${pattern}`);
+  }
+
+  const session = await page.target().createCDPSession();
+  try {
+    await deleteNusukCookies(session, pattern);
+    for (const cookie of snapshot.cookies) {
+      const result = await session.send(
+        "Network.setCookie",
+        toCookieRestoreParams(cookie)
+      );
+      if (result.success === false) {
+        throw new Error(
+          `Browser rejected a saved Nusuk cookie matching ${pattern}`
+        );
+      }
+    }
+
+    const restoredCookies = await getNusukCookiesMatchingPattern(
+      session,
+      pattern
+    );
+    const missingCookies = snapshot.cookies.filter(
+      (savedCookie) =>
+        !restoredCookies.some(
+          (restoredCookie) =>
+            restoredCookie.name === savedCookie.name &&
+            restoredCookie.domain === savedCookie.domain &&
+            restoredCookie.path === savedCookie.path &&
+            restoredCookie.value === savedCookie.value
+        )
+    );
+    if (missingCookies.length) {
+      throw new Error(
+        `Failed to restore ${missingCookies.length} Nusuk cookie(s) matching ${pattern}`
+      );
+    }
+    console.log(
+      `[NSH] Restored ${snapshot.cookies.length} Nusuk cookie(s) matching ${pattern}`
+    );
+    return snapshot.cookies.length;
+  } finally {
+    await session.detach();
+  }
+}
+
+async function executeGorillaCookieAction(action) {
+  switch (action.operation) {
+    case "inspect":
+      return inspectCookiesMatchingPattern(action.pattern);
+    case "delete":
+      return deleteCookiesMatchingPattern(action.pattern);
+    case "save":
+      return saveCookiesMatchingPattern(action.pattern);
+    case "restore":
+      return restoreCookiesMatchingPattern(action.pattern);
+    default:
+      throw new Error(
+        `Unsupported Gorilla cookie operation: ${action.operation}`
+      );
+  }
+}
+
+function getCookieActionTitles(action) {
+  if (typeof action.name === "string" && action.name.trim()) {
+    return { title: action.name, arabicTitle: "" };
+  }
+
+  const labels = {
+    inspect: ["Inspect cookies", "عرض ملفات الارتباط"],
+    delete: ["Delete cookies", "حذف ملفات الارتباط"],
+    save: ["Save cookie snapshot", "حفظ نسخة ملفات الارتباط"],
+    restore: ["Restore cookie snapshot", "استعادة نسخة ملفات الارتباط"],
+  };
+  const [englishTitle, arabicTitle] = labels[action.operation];
+  return {
+    title: `${englishTitle}: ${action.pattern}`,
+    arabicTitle: `${arabicTitle}: ${action.pattern}`,
+  };
+}
+
+function createGorillaCookieButton(action, index) {
+  const titles = getCookieActionTitles(action);
+  const confirmations = {
+    inspect: ["", ""],
+    delete: [
+      `Delete all Nusuk cookies matching ${action.pattern}?`,
+      `حذف جميع ملفات ارتباط نسك المطابقة لـ ${action.pattern}؟`,
+    ],
+    save: [
+      `Save or replace the local snapshot of Nusuk cookies matching ${action.pattern}?`,
+      `حفظ أو استبدال النسخة المحلية لملفات ارتباط نسك المطابقة لـ ${action.pattern}؟`,
+    ],
+    restore: [
+      `Replace current Nusuk cookies matching ${action.pattern} with the saved snapshot?`,
+      `استبدال ملفات ارتباط نسك الحالية المطابقة لـ ${action.pattern} بالنسخة المحفوظة؟`,
+    ],
+  }[action.operation];
+  return {
+    name: `gorillaCookie${action.operation}${index + 1}`,
+    ...titles,
+    confirmationMessage: confirmations[0],
+    arabicConfirmationMessage: confirmations[1],
+    cancelledTitle: "Action cancelled | تم إلغاء الإجراء",
+    workingTitle: `${titles.title}... | جارٍ التنفيذ...`,
+    completedTitle: `${titles.title} completed | اكتمل: ${titles.arabicTitle}`,
+    errorTitle: `${titles.title} failed; retry | فشل: ${titles.arabicTitle}`,
+    displayResult: action.operation === "inspect",
+    repeatable: true,
+    action: async () => {
+      console.log(
+        `[NSH] Executing Gorilla cookie ${action.operation} for ${action.pattern}`
+      );
+      return executeGorillaCookieAction(action);
+    },
+  };
+}
+
+function getGorillaCookieActions() {
+  return getGorillaConfigs().flatMap((gorilla) =>
+    (Array.isArray(gorilla?.actions) ? gorilla.actions : []).flatMap(
+      (action) => {
+        const type = String(action?.type || "").toLowerCase();
+        const operation = String(
+          action?.operation || action?.action || ""
+        ).toLowerCase();
+        if (
+          type !== "cookie" ||
+          !["inspect", "delete", "save", "restore"].includes(operation) ||
+          typeof action.pattern !== "string" ||
+          !action.pattern.length
+        ) {
+          return [];
+        }
+        return [{ ...action, operation }];
+      }
+    )
+  );
+}
+
+function getGorillaConfigs() {
+  const submission = global.submissionGorilla;
+  if (Array.isArray(submission)) {
+    const directCookieActions = submission.filter(
+      (entry) =>
+        String(entry?.type || "").toLowerCase() === "cookie" &&
+        !Array.isArray(entry?.actions)
+    );
+    if (directCookieActions.length) {
+      return [
+        ...submission.filter((entry) => !directCookieActions.includes(entry)),
+        { actions: directCookieActions },
+      ];
+    }
+    return submission;
+  }
+  if (Array.isArray(submission?.gorillas)) {
+    return submission.gorillas;
+  }
+  if (Array.isArray(submission?.configs)) {
+    return submission.configs;
+  }
+  return Array.isArray(submission?.actions) ? [submission] : [];
+}
+
+function getGorillaScriptDiagnostic() {
+  const configs = getGorillaConfigs();
+  const actions = configs.flatMap((config) =>
+    Array.isArray(config?.actions) ? config.actions : []
+  );
+  const cookieActions = actions.filter(
+    (action) => String(action?.type || "").toLowerCase() === "cookie"
+  );
+  const supportedActions = getGorillaCookieActions();
+  const scriptType = Array.isArray(global.submissionGorilla)
+    ? "array"
+    : global.submissionGorilla === null
+      ? "null"
+      : typeof global.submissionGorilla;
+
+  return [
+    "No cookie action buttons were created.",
+    `Parsed Gorilla value: ${scriptType}; configurations: ${configs.length}; actions: ${actions.length}; cookie actions: ${cookieActions.length}; supported buttons: ${supportedActions.length}.`,
+    "Retrieved Gorilla script:",
+    formatGorillaScriptForDisplay(),
+  ].join("\n");
+}
+
+function formatGorillaScriptForDisplay() {
+  const script = data?.system?.gorillaScript;
+  if (typeof script === "string") {
+    if (!script.trim()) {
+      return "(No Gorilla script was supplied.)";
+    }
+    try {
+      return JSON.stringify(JSON.parse(script), null, 2);
+    } catch {
+      return script;
+    }
+  }
+  return script == null
+    ? "(No Gorilla script was supplied.)"
+    : JSON.stringify(script, null, 2) || String(script);
+}
+
 async function takeScreenShot(elementSelector) {
   const passenger = data.travellers[util.getSelectedTraveler()]; // Get the current traveler
   // screen shot and save it as the visa picture
@@ -1699,14 +2297,19 @@ async function gorillaHandler(gorillaConfig) {
   console.log(gorillaConfig);
   const actions = gorillaConfig?.actions;
 
-  for (const action of actions) {
-    if (gorillaMemory[action.id]) {
+  for (const [actionIndex, action] of actions.entries()) {
+    const actionKey =
+      action.id || `${gorillaConfig.regex || "unknown"}:${actionIndex}`;
+    if (gorillaMemory[actionKey]) {
       continue;
     }
-    gorillaMemory[action.id] = true;
+    gorillaMemory[actionKey] = true;
     if (action.goto) {
       await page.goto(action.goto);
       return;
+    }
+    if (action.type === "cookie") {
+      continue;
     }
     if (action.timeout) {
       await new Promise((resolve) => setTimeout(resolve, action.timeout));
